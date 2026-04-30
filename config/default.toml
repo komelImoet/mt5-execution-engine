@@ -1,0 +1,49 @@
+[watcher]
+# Directory where TradingAgents writes its JSON state logs.
+# "~" expands to the user's home directory.
+log_dir = "~/.tradingagents/logs"
+# Debounce window in milliseconds — multiple events within this window
+# for the same file are collapsed into one.
+debounce_ms = 1000
+
+[mt5]
+# Path to the Python sidecar script (relative to engine binary or absolute).
+sidecar_path = "./sidecar/mt5_sidecar.py"
+# Python interpreter to use.
+python_bin = "python3"
+# MT5 account credentials. Leave login=0 to use the currently-logged-in terminal.
+mt5_login = 0
+mt5_password = ""
+mt5_server = ""
+
+[risk]
+# Maximum percentage of account equity allocated to a single ticker position (0–100).
+max_position_pct = 10.0
+# Maximum percentage of total account equity across ALL open positions (0–100).
+max_total_exposure_pct = 50.0
+# Minimum rating required for order execution. Decisions at or below this
+# rating will be skipped. Options: Buy, Overweight, Hold, Underweight, Sell.
+min_rating = "Hold"
+# When true, a stop-loss price is required for every order. If the decision
+# doesn't include one, default_stop_loss_pct is used.
+require_stop_loss = true
+# Fallback stop-loss distance (as % of entry price) when the decision omits one.
+default_stop_loss_pct = 5.0
+
+[execution]
+# Maximum allowed slippage as a percentage of the requested price.
+max_slippage_pct = 0.5
+# Number of retry attempts for failed orders.
+retry_attempts = 3
+# Delay between retries in milliseconds.
+retry_delay_ms = 1000
+# How often to poll MT5 for position updates (milliseconds).
+position_poll_interval_ms = 5000
+
+[logging]
+# Log level: trace, debug, info, warn, error.
+level = "info"
+# When true, log output is JSON-formatted (one object per line).
+json_format = false
+# Directory for persistent log files. Leave empty to log to stdout only.
+log_dir = ""
