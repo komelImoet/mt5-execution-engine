@@ -6,4 +6,5 @@ pub mod order;
 pub mod parser;
 pub mod position;
 pub mod risk;
+pub mod telegram;
 pub mod watcher;

@@ -13,6 +13,7 @@ use mt5_execution_engine::decision::{Decision, TraderAction};
 use mt5_execution_engine::order::{OrderDirection, OrderManager};
 use mt5_execution_engine::position::PositionTracker;
 use mt5_execution_engine::risk::{RiskDecision, RiskManager};
+use mt5_execution_engine::telegram::TelegramBot;
 use mt5_execution_engine::watcher::DecisionWatcher;
 
 /// MT5 Execution Engine — real-time trade execution bridge for TradingAgents.
@@ -61,6 +62,12 @@ async fn main() -> anyhow::Result<()> {
     )));
     let position_tracker = Arc::new(Mutex::new(PositionTracker::new(dec!(0), dec!(0))));
     let shutdown = CancellationToken::new();
+
+    // Telegram notifier
+    let telegram = Arc::new(TelegramBot::from_env());
+    if telegram.send_health("Engine starting...").is_err() {
+        warn!("Initial Telegram health check failed (token may not be configured)");
+    }
 
     // Connect to MT5 (skip in dry-run mode)
     let connector: Option<Arc<Mutex<MT5Connector>>> = if !cli.dry_run {
@@ -120,8 +127,13 @@ async fn main() -> anyhow::Result<()> {
     let poll_connector = connector.clone();
     let poll_pt = position_tracker.clone();
     let poll_rm = risk_manager.clone();
+    let poll_tg = telegram.clone();
     let poll_interval = cfg.execution.position_poll_interval_ms;
     let poll_handle = tokio::spawn(async move {
+        let mut last_summary = std::time::Instant::now();
+        let summary_interval = std::time::Duration::from_secs(3600); // every hour
+        let mut health_ok = true;
+
         loop {
             tokio::select! {
                 _ = poll_shutdown.cancelled() => break,
@@ -139,16 +151,37 @@ async fn main() -> anyhow::Result<()> {
 
                 // Sync positions
                 if let Ok(positions) = conn.get_positions() {
+                    let num_positions = positions.len();
                     let mut pt = poll_pt.lock().await;
                     pt.sync_positions(positions);
 
                     let mut rm = poll_rm.lock().await;
                     rm.sync_account(pt.equity(), &pt.exposure_by_ticker());
+
+                    // Send periodic summary
+                    if last_summary.elapsed() >= summary_interval {
+                        let (eq, bal) = (pt.equity(), pt.balance());
+                        let exposure_str = format!("{}", pt.total_exposure());
+                        let _ = poll_tg.send_position_summary(
+                            num_positions,
+                            &format!("{:.2}", eq),
+                            &format!("{:.2}", bal),
+                            &exposure_str,
+                        );
+                        last_summary = std::time::Instant::now();
+                    }
                 }
 
                 // Health check
-                if !conn.health_check() {
+                let healthy = conn.health_check();
+                if !healthy && health_ok {
+                    health_ok = false;
+                    let _ = poll_tg.send_error("MT5", "Health check failed");
                     warn!("MT5 health check failed — will retry on next poll.");
+                } else if healthy && !health_ok {
+                    health_ok = true;
+                    let _ = poll_tg.send_health("MT5 reconnected");
+                    info!("MT5 health restored.");
                 }
             }
         }
@@ -157,6 +190,7 @@ async fn main() -> anyhow::Result<()> {
     // Main processing loop: consume decisions from the watcher
     let _process_shutdown = shutdown.clone();
     let process_connector = connector.clone();
+    let process_tg = telegram.clone();
     let process_handle = tokio::spawn(async move {
         while let Some(decision) = rx.recv().await {
             info!(
@@ -164,11 +198,16 @@ async fn main() -> anyhow::Result<()> {
                 decision.ticker, decision.trade_date, decision.rating
             );
 
+            // 0. Notify: decision received
+            let _ = process_tg.send_decision(&decision);
+
             // 1. Risk check
             let risk_result = {
                 let rm = risk_manager.lock().await;
                 rm.evaluate(&decision)
             };
+
+            let _ = process_tg.send_risk_decision(&decision.ticker, &risk_result);
 
             match risk_result {
                 RiskDecision::Rejected(reason) => {
@@ -239,6 +278,13 @@ async fn main() -> anyhow::Result<()> {
                         let mut om = order_manager.lock().await;
                         om.mark_filled(&order_id, ticket, fill_price, None);
 
+                        let _ = process_tg.send_order_filled(
+                            &decision.ticker,
+                            ticket,
+                            &format!("{:.2}", fill_price),
+                            direction,
+                        );
+
                         // Refresh position tracker immediately
                         if let Ok(positions) = conn.get_positions() {
                             let mut pt = position_tracker.lock().await;
@@ -249,12 +295,21 @@ async fn main() -> anyhow::Result<()> {
                         error!("Order FAILED for {}: {e}", decision.ticker);
                         let mut om = order_manager.lock().await;
                         om.mark_rejected(&order_id, &format!("{e}"));
+
+                        let _ = process_tg.send_order_failed(&decision.ticker, &format!("{e}"));
                     }
                 }
             } else {
                 info!(
                     "DRY RUN — would have sent order: {} {:?} vol={} sl={:?} tp={:?}",
                     decision.ticker, direction, volume, sl, decision.price_target
+                );
+                let _ = process_tg.send_info(
+                    "DRY RUN",
+                    &format!(
+                        "{} | {:?} | vol={} | sl={:?} | tp={:?}",
+                        decision.ticker, direction, volume, sl, decision.price_target
+                    ),
                 );
             }
         }
